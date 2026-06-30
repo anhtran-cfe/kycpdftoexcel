@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+venv/
+.venv/
+
+# Streamlit secrets — NEVER commit real API keys (repo is public)
+.streamlit/secrets.toml
+secrets.toml
+
+# Environment / local
+.env
+*.log
+*.tmp
+.DS_Store
+
+# Local data / outputs
+*.xlsx

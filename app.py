@@ -5,6 +5,7 @@ import pandas as pd
 from io import BytesIO
 import google.generativeai as genai
 from typing import List, Dict, Any
+import re
 
 # Page configuration
 st.set_page_config(
@@ -74,6 +75,61 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
+def get_gemini_api_keys() -> List[str]:
+    """Collect all Gemini API keys configured in Streamlit secrets.
+
+    Supported formats (checked in order, then de-duplicated):
+      - GEMINI_API_KEYS: a list ["key1", "key2", ...] or a comma/newline string.
+      - GEMINI_API_KEY_1 ... GEMINI_API_KEY_N: numbered keys.
+      - GEMINI_API_KEY: a single key.
+    Returns a de-duplicated list of non-empty key strings. Safe to call even
+    when no secrets file exists (returns []).
+    """
+    keys = []
+    try:
+        bundle = st.secrets.get("GEMINI_API_KEYS", None)
+    except Exception:
+        bundle = None
+    if bundle:
+        if isinstance(bundle, (list, tuple)):
+            keys.extend(str(k).strip() for k in bundle)
+        elif isinstance(bundle, str):
+            keys.extend(part.strip() for part in re.split(r"[,\n]", bundle))
+    for i in range(1, 51):
+        try:
+            k = st.secrets.get(f"GEMINI_API_KEY_{i}", "")
+        except Exception:
+            k = ""
+        if k:
+            keys.append(str(k).strip())
+    try:
+        single = st.secrets.get("GEMINI_API_KEY", "")
+    except Exception:
+        single = ""
+    if single:
+        keys.append(str(single).strip())
+    seen = set()
+    result = []
+    for k in keys:
+        if k and k not in seen:
+            seen.add(k)
+            result.append(k)
+    return result
+
+
+def _is_retryable_error(error: Exception) -> bool:
+    """True for rate-limit / quota / transient errors worth retrying on a
+    different API key."""
+    msg = str(error).lower()
+    markers = [
+        "429", "resource_exhausted", "resource exhausted", "quota",
+        "rate limit", "rate-limit", "too many requests", "exceeded",
+        "503", "unavailable", "overloaded", "500", "internal error",
+        "deadline",
+    ]
+    return any(marker in msg for marker in markers)
+
+
 def configure_gemini_api(api_key: str):
     """Configure Gemini API with the provided key"""
     try:
@@ -83,19 +139,22 @@ def configure_gemini_api(api_key: str):
         st.error(f"Lỗi cấu hình API: {str(e)}")
         return False
 
-def extract_table_from_pdf(pdf_file, api_key: str) -> List[Dict[str, Any]]:
+def extract_table_from_pdf(pdf_file, api_keys) -> List[Dict[str, Any]]:
     """Extract table data from PDF using Gemini AI"""
     try:
-        # Configure API
-        if not configure_gemini_api(api_key):
+        # Normalize keys: accept a single string or a list -> clean list
+        if isinstance(api_keys, str):
+            api_keys = [api_keys]
+        api_keys = [str(k).strip() for k in api_keys if k and str(k).strip()]
+        if not api_keys:
+            st.error("Chưa cấu hình Gemini API key.")
             return []
         
         # Read PDF as bytes and convert to base64
         pdf_bytes = pdf_file.read()
         base64_pdf = base64.b64encode(pdf_bytes).decode('utf-8')
         
-        # Initialize Gemini model
-        model = genai.GenerativeModel('gemini-2.0-flash-exp')
+        # (A Gemini model is created per-key inside the rotation loop below.)
         
         # Prompt in Vietnamese
         prompt = """
@@ -115,13 +174,34 @@ def extract_table_from_pdf(pdf_file, api_key: str) -> List[Dict[str, Any]]:
             "data": base64_pdf
         }
         
-        # Generate content
-        response = model.generate_content(
-            [pdf_part, prompt],
-            generation_config=genai.GenerationConfig(
-                response_mime_type="application/json",
+        # Generate content: rotate across keys, fail over on rate-limit/quota
+        n = len(api_keys)
+        start = st.session_state.get('gemini_rr_index', 0) % n
+        response = None
+        last_error = None
+        for attempt in range(n):
+            key = api_keys[(start + attempt) % n]
+            try:
+                genai.configure(api_key=key)
+                model = genai.GenerativeModel('gemini-2.0-flash-exp')
+                response = model.generate_content(
+                    [pdf_part, prompt],
+                    generation_config=genai.GenerationConfig(
+                        response_mime_type="application/json",
+                    )
+                )
+                st.session_state['gemini_rr_index'] = (start + attempt + 1) % n
+                break
+            except Exception as gen_error:
+                last_error = gen_error
+                if n > 1 and _is_retryable_error(gen_error):
+                    continue
+                raise
+        if response is None:
+            raise Exception(
+                f"Tất cả {n} API key đều bị giới hạn (rate-limit/quota). "
+                f"Lỗi cuối: {last_error}"
             )
-        )
         
         # Parse response
         if not response.text:
@@ -178,6 +258,9 @@ def main():
     st.markdown('<h1 class="main-header">📊 PDF to Excel AI</h1>', unsafe_allow_html=True)
     st.markdown('<p class="sub-header">Chuyển đổi PDF sang Excel trong tích tắc với AI</p>', unsafe_allow_html=True)
     
+    # Pooled keys from Streamlit Secrets (round-robin + automatic failover)
+    secret_keys = get_gemini_api_keys()
+
     # API Key input in sidebar
     with st.sidebar:
         st.markdown("### ⚙️ Cấu hình")
@@ -187,7 +270,9 @@ def main():
             help="Nhập API key của bạn từ Google AI Studio"
         )
         
-        if not api_key:
+        if secret_keys:
+            st.success(f"✅ Đang dùng {len(secret_keys)} key từ Streamlit Secrets (tự xoay vòng + failover)")
+        if not api_key and not secret_keys:
             st.warning("⚠️ Vui lòng nhập API key để sử dụng")
             st.markdown("""
             **Hướng dẫn lấy API key:**
@@ -214,8 +299,13 @@ def main():
         - Dữ liệu xuất ra ở định dạng CSV (mở được bằng Excel)
         """)
     
+    # Build the working key pool: Secrets first, then the optional sidebar key
+    effective_keys = list(secret_keys)
+    if api_key and api_key not in effective_keys:
+        effective_keys.append(api_key)
+
     # Main content
-    if not api_key:
+    if not effective_keys:
         # Show features when no API key
         st.info("👆 Vui lòng nhập Gemini API Key ở thanh bên trái để bắt đầu")
         
@@ -270,7 +360,7 @@ def main():
                     uploaded_file.seek(0)
                     
                     # Extract data
-                    extracted_data = extract_table_from_pdf(uploaded_file, api_key)
+                    extracted_data = extract_table_from_pdf(uploaded_file, effective_keys)
                     
                     if extracted_data:
                         # Store in session state
