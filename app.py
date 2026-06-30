@@ -75,6 +75,7 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
+
 def get_gemini_api_keys() -> List[str]:
     """Collect all Gemini API keys configured in Streamlit secrets.
 
@@ -140,7 +141,12 @@ def configure_gemini_api(api_key: str):
         return False
 
 def extract_table_from_pdf(pdf_file, api_keys) -> List[Dict[str, Any]]:
-    """Extract table data from PDF using Gemini AI"""
+    """Extract table data from PDF using Gemini AI.
+
+    `api_keys` may be a single key string or a list of keys. With multiple
+    keys, requests are load-balanced round-robin and automatically fail over
+    to the next key on a rate-limit / quota error.
+    """
     try:
         # Normalize keys: accept a single string or a list -> clean list
         if isinstance(api_keys, str):
@@ -149,13 +155,11 @@ def extract_table_from_pdf(pdf_file, api_keys) -> List[Dict[str, Any]]:
         if not api_keys:
             st.error("Chưa cấu hình Gemini API key.")
             return []
-        
+
         # Read PDF as bytes and convert to base64
         pdf_bytes = pdf_file.read()
         base64_pdf = base64.b64encode(pdf_bytes).decode('utf-8')
-        
-        # (A Gemini model is created per-key inside the rotation loop below.)
-        
+
         # Prompt in Vietnamese
         prompt = """
         Bạn là một chuyên gia xử lý dữ liệu. Nhiệm vụ của bạn là phân tích file PDF được cung cấp.
@@ -167,13 +171,13 @@ def extract_table_from_pdf(pdf_file, api_keys) -> List[Dict[str, Any]]:
         6. Nếu có nhiều bảng, hãy gộp chúng lại nếu cấu trúc giống nhau, hoặc chỉ lấy bảng quan trọng nhất chứa nhiều dữ liệu nhất.
         7. Chỉ trả về JSON thuần, không markdown, không ```json```.
         """
-        
+
         # Create content parts
         pdf_part = {
             "mime_type": "application/pdf",
             "data": base64_pdf
         }
-        
+
         # Generate content: rotate across keys, fail over on rate-limit/quota
         n = len(api_keys)
         start = st.session_state.get('gemini_rr_index', 0) % n
@@ -190,6 +194,7 @@ def extract_table_from_pdf(pdf_file, api_keys) -> List[Dict[str, Any]]:
                         response_mime_type="application/json",
                     )
                 )
+                # Advance pointer so the next call starts at the following key.
                 st.session_state['gemini_rr_index'] = (start + attempt + 1) % n
                 break
             except Exception as gen_error:
@@ -202,11 +207,11 @@ def extract_table_from_pdf(pdf_file, api_keys) -> List[Dict[str, Any]]:
                 f"Tất cả {n} API key đều bị giới hạn (rate-limit/quota). "
                 f"Lỗi cuối: {last_error}"
             )
-        
+
         # Parse response
         if not response.text:
             raise Exception("Không nhận được phản hồi từ Gemini.")
-        
+
         # Clean response text (remove markdown if present)
         response_text = response.text.strip()
         if response_text.startswith("```json"):
@@ -214,9 +219,9 @@ def extract_table_from_pdf(pdf_file, api_keys) -> List[Dict[str, Any]]:
         if response_text.endswith("```"):
             response_text = response_text[:-3]
         response_text = response_text.strip()
-        
+
         data = json.loads(response_text)
-        
+
         # Handle different response formats
         if isinstance(data, list):
             return data
@@ -225,9 +230,9 @@ def extract_table_from_pdf(pdf_file, api_keys) -> List[Dict[str, Any]]:
             for value in data.values():
                 if isinstance(value, list):
                     return value
-        
+
         raise Exception("Cấu trúc dữ liệu trả về không hợp lệ.")
-        
+
     except json.JSONDecodeError as e:
         st.error(f"Lỗi phân tích JSON: {str(e)}")
         st.error(f"Response text: {response.text[:500]}")
@@ -240,16 +245,16 @@ def convert_to_csv(data: List[Dict[str, Any]], filename: str) -> bytes:
     """Convert extracted data to CSV with UTF-8 BOM for Excel compatibility"""
     if not data:
         return b''
-    
+
     df = pd.DataFrame(data)
-    
+
     # Convert to CSV with UTF-8 BOM for Excel
     csv_buffer = BytesIO()
     # Add BOM for Excel UTF-8 compatibility
-    csv_buffer.write('\ufeff'.encode('utf-8'))
+    csv_buffer.write('﻿'.encode('utf-8'))
     df.to_csv(csv_buffer, index=False, encoding='utf-8')
     csv_buffer.seek(0)
-    
+
     return csv_buffer.getvalue()
 
 # Main app
@@ -257,7 +262,7 @@ def main():
     # Header
     st.markdown('<h1 class="main-header">📊 PDF to Excel AI</h1>', unsafe_allow_html=True)
     st.markdown('<p class="sub-header">Chuyển đổi PDF sang Excel trong tích tắc với AI</p>', unsafe_allow_html=True)
-    
+
     # Pooled keys from Streamlit Secrets (round-robin + automatic failover)
     secret_keys = get_gemini_api_keys()
 
@@ -269,7 +274,7 @@ def main():
             type="password",
             help="Nhập API key của bạn từ Google AI Studio"
         )
-        
+
         if secret_keys:
             st.success(f"✅ Đang dùng {len(secret_keys)} key từ Streamlit Secrets (tự xoay vòng + failover)")
         if not api_key and not secret_keys:
@@ -281,7 +286,7 @@ def main():
             3. Tạo API key mới
             4. Copy và paste vào đây
             """)
-        
+
         st.markdown("---")
         st.markdown("### 📋 Hướng dẫn sử dụng")
         st.markdown("""
@@ -290,7 +295,7 @@ def main():
         3. Chờ AI xử lý
         4. Tải xuống file Excel
         """)
-        
+
         st.markdown("---")
         st.markdown("### 💡 Lưu ý")
         st.markdown("""
@@ -298,7 +303,7 @@ def main():
         - Hỗ trợ tiếng Việt đầy đủ
         - Dữ liệu xuất ra ở định dạng CSV (mở được bằng Excel)
         """)
-    
+
     # Build the working key pool: Secrets first, then the optional sidebar key
     effective_keys = list(secret_keys)
     if api_key and api_key not in effective_keys:
@@ -308,10 +313,10 @@ def main():
     if not effective_keys:
         # Show features when no API key
         st.info("👆 Vui lòng nhập Gemini API Key ở thanh bên trái để bắt đầu")
-        
+
         # Feature showcase
         col1, col2, col3 = st.columns(3)
-        
+
         with col1:
             st.markdown("""
             <div class="feature-card">
@@ -319,7 +324,7 @@ def main():
                 <p>Tự động phát hiện tiêu đề cột và hàng, xử lý cả các bảng phức tạp hoặc bị góp ô.</p>
             </div>
             """, unsafe_allow_html=True)
-        
+
         with col2:
             st.markdown("""
             <div class="feature-card">
@@ -327,7 +332,7 @@ def main():
                 <p>Sử dụng model AI mới nhất của Google để đọc hiểu tài liệu như con người.</p>
             </div>
             """, unsafe_allow_html=True)
-        
+
         with col3:
             st.markdown("""
             <div class="feature-card">
@@ -335,7 +340,7 @@ def main():
                 <p>File xuất ra hỗ trợ đầy đủ tiếng Việt (UTF-8) và tương thích mọi phiên bản Excel.</p>
             </div>
             """, unsafe_allow_html=True)
-        
+
     else:
         # File upload
         uploaded_file = st.file_uploader(
@@ -343,7 +348,7 @@ def main():
             type=['pdf'],
             help="Chọn file PDF chứa bảng dữ liệu cần trích xuất"
         )
-        
+
         if uploaded_file:
             # Display file info
             col1, col2 = st.columns([2, 1])
@@ -352,16 +357,16 @@ def main():
             with col2:
                 if st.button("🔄 Tải file khác"):
                     st.rerun()
-            
+
             # Process button
             if st.button("✨ Trích xuất dữ liệu", type="primary"):
                 with st.spinner("🤖 Gemini đang đọc và trích xuất dữ liệu từ file của bạn..."):
                     # Reset file pointer
                     uploaded_file.seek(0)
-                    
+
                     # Extract data
                     extracted_data = extract_table_from_pdf(uploaded_file, effective_keys)
-                    
+
                     if extracted_data:
                         # Store in session state
                         st.session_state['extracted_data'] = extracted_data
@@ -369,14 +374,14 @@ def main():
                         st.success("✅ Trích xuất dữ liệu thành công!")
                     else:
                         st.error("❌ Không tìm thấy dữ liệu bảng nào trong file PDF này.")
-        
+
         # Display results if available
         if 'extracted_data' in st.session_state and st.session_state['extracted_data']:
             data = st.session_state['extracted_data']
             filename = st.session_state.get('filename', 'document.pdf')
-            
+
             st.markdown("---")
-            
+
             # Results header
             col1, col2 = st.columns([2, 1])
             with col1:
@@ -393,7 +398,7 @@ def main():
                         mime="text/csv",
                         type="primary"
                     )
-            
+
             # Display data
             df = pd.DataFrame(data)
             st.dataframe(
@@ -401,7 +406,7 @@ def main():
                 use_container_width=True,
                 height=400
             )
-            
+
             # Footer info
             st.caption(f"💡 Powered by Gemini 2.0 Flash • Hiển thị tất cả {len(data)} dòng")
 
